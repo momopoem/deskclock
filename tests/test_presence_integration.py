@@ -12,6 +12,7 @@ from typing import Callable, Optional
 sys.path.insert(0, str(Path(__file__).parents[1] / 'app'))
 import config
 from services.presence_controller import PresenceController
+from services.camera_process import run_camera_command, CameraCancelled
 
 
 def clock_definitions(*names):
@@ -21,7 +22,8 @@ def clock_definitions(*names):
     env = dict(vars(config), dataclass=dataclasses.dataclass, replace=dataclasses.replace,
                Callable=Callable, Optional=Optional, os=os,
                FACE_RECOG_SCRIPT=__file__, FACE_RECOG_PY=sys.executable,
-               FACE_RECOG_TIMEOUT_SEC=12)
+               FACE_RECOG_TIMEOUT_SEC=12, run_camera_command=run_camera_command,
+               CameraCancelled=CameraCancelled)
     exec(compile(ast.Module(body=body, type_ignores=[]), 'clock-definitions', 'exec'), env)
     return env
 
@@ -79,23 +81,25 @@ def test_presence_reaches_real_display_power_decisions():
     assert step(650.8, 0).hdmi_cmd == 'ON'
 
 
-def test_off_state_wake_is_camera_gated_but_active_pir_is_not():
-    source = (Path(__file__).parents[1] / 'app/clock.py').read_text(encoding='utf-8')
-    pending = source.index('session = None\n        camera_result = camera_check.poll()')
-    wake_confirm = source.index('presence.confirm_wake_motion(now_mono, camera_result)', pending)
-    wake_session = source.index('session = display_light.motion(now_mono)', wake_confirm)
-    off_gate = source.index('if wake_confirmation_required or display_light.state == "OFF":', wake_session)
-    wake_request = source.index('purpose="wake_motion"', off_gate)
-    active_pir = source.index('presence.accept_active_pir(now_mono)', wake_request)
-    active_session = source.index('session = display_light.motion(now_mono)', active_pir)
-    assert pending < wake_confirm < wake_session < off_gate < wake_request < active_pir < active_session
-
-
-def test_clock_starts_bright_but_keeps_external_wake_camera_gated():
-    source = (Path(__file__).parents[1] / 'app/clock.py').read_text(encoding='utf-8')
-    controller = source.index('display_light = DisplayLightController(')
-    assert 'initial_state="ON"' in source[controller:controller + 700]
-    gate = source.index('wake_confirmation_required = True', controller)
-    wake_request = source.index('purpose="wake_motion"', gate)
-    active_pir = source.index('presence.accept_active_pir(now_mono)', wake_request)
-    assert controller < gate < wake_request < active_pir
+def test_clock_uses_session_coordinator_for_actual_display_commands():
+    """Verify wiring; behavior of coordinator is exercised with real controllers."""
+    tree = ast.parse((Path(__file__).parents[1] / 'app/clock.py').read_text())
+    main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'main')
+    assignments = [n for n in ast.walk(main) if isinstance(n, ast.Assign)]
+    assert any(isinstance(n.value, ast.Call) and
+               isinstance(n.value.func, ast.Name) and
+               n.value.func.id == 'PresenceSessionCoordinator'
+               for n in assignments)
+    assert any(isinstance(n.value, ast.Call) and
+               isinstance(n.value.func, ast.Attribute) and
+               isinstance(n.value.func.value, ast.Name) and
+               n.value.func.value.id == 'presence_session' and
+               n.value.func.attr == 'step' and
+               any(isinstance(t, ast.Name) and t.id == 'session' for t in n.targets)
+               for n in assignments)
+    assert any(isinstance(n.value, ast.Call) and
+               isinstance(n.value.func, ast.Name) and
+               n.value.func.id == 'DisplayLightController' and
+               any(k.arg == 'initial_state' and isinstance(k.value, ast.Constant)
+                   and k.value.value == 'ON' for k in n.value.keywords)
+               for n in assignments)

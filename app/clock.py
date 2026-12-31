@@ -17,7 +17,7 @@ Desk Side Clock
 
 Product Name : Desk Side Clock
 Release Type : Product Version
-Version      : v2.4.9
+Version      : v2.5.0
 Status       : Release
 
 Notes:
@@ -85,7 +85,9 @@ from utils.common import (
     _is_fresh,
 )
 from services.ntp_monitor import ntp_monitor_update
-from services.presence_controller import PresenceController, PresenceSettings, CameraCheckWorker
+from services.presence_controller import PresenceController, PresenceSettings
+from services.session_camera import SessionCameraScheduler, PresenceSessionCoordinator
+from services.camera_process import run_camera_command, CameraCancelled
 from services.display_light_controller import DisplayLightController, LightOnDelivery, LightOffDelivery
 from services.tv_controller import SwitchBotPlugPowerReader, TvPowerDelivery, TvPowerStateReader
 from sensors import (
@@ -542,7 +544,7 @@ FACE_RECOG_TIMEOUT_SEC = 12
 DOORWAY_MOTION_SCRIPT = os.path.expanduser("~/deskclock/face/doorway_motion.py")
 DOORWAY_MOTION_TIMEOUT_SEC = 4
 
-def run_face_recognize_once() -> dict:
+def run_face_recognize_once(cancel=None) -> dict:
     """Run recognize_once.py and parse JSON output.
 
     Returns dict. Expected keys (best-effort): ok, found_face, is_authorized_user, confidence
@@ -553,15 +555,13 @@ def run_face_recognize_once() -> dict:
         return {"ok": False, "error": "recognize_script_missing", "path": FACE_RECOG_SCRIPT}
 
     try:
-        p = subprocess.run(
+        out = run_camera_command(
             [FACE_RECOG_PY, FACE_RECOG_SCRIPT],
-            capture_output=True,
-            text=True,
             timeout=FACE_RECOG_TIMEOUT_SEC,
-            check=False,
+            cancel=cancel,
             env={**os.environ, "DESKCLOCK_FACE_SAVE_DEBUG": "0"},
         )
-        out = (p.stdout or "").strip()
+        out = (out or "").strip()
         # Some OpenCV warnings may be printed to stdout; try to extract last JSON object.
         data = None
         for line in reversed(out.splitlines()):
@@ -573,22 +573,24 @@ def run_face_recognize_once() -> dict:
         if not isinstance(data, dict):
             return {"ok": False, "error": "bad_json_type"}
         return data
+    except CameraCancelled:
+        return {"ok": False, "error": "cancelled"}
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "timeout"}
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
 
-def run_doorway_motion_once() -> dict:
+def run_doorway_motion_once(cancel=None) -> dict:
     """Sample only the calibrated doorway ROI; do not save camera frames."""
     import subprocess, json
 
     if not os.path.exists(DOORWAY_MOTION_SCRIPT):
         return {"ok": False, "error": "doorway_script_missing"}
     try:
-        p = subprocess.run(
-            [FACE_RECOG_PY, DOORWAY_MOTION_SCRIPT], capture_output=True, text=True,
-            timeout=DOORWAY_MOTION_TIMEOUT_SEC, check=False,
+        out = run_camera_command(
+            [FACE_RECOG_PY, DOORWAY_MOTION_SCRIPT],
+            timeout=DOORWAY_MOTION_TIMEOUT_SEC, cancel=cancel,
             env={
                 **os.environ,
                 "DESKCLOCK_DOORWAY_ROI": ",".join(str(v) for v in DISPLAY_DOORWAY_ROI),
@@ -603,7 +605,7 @@ def run_doorway_motion_once() -> dict:
                 "DESKCLOCK_DOORWAY_MIN_QUALIFIED_PAIRS": str(DISPLAY_DOORWAY_MIN_QUALIFIED_PAIRS),
             },
         )
-        for line in reversed((p.stdout or "").splitlines()):
+        for line in reversed((out or "").splitlines()):
             try:
                 data = json.loads(line)
             except json.JSONDecodeError:
@@ -611,17 +613,19 @@ def run_doorway_motion_once() -> dict:
             if isinstance(data, dict):
                 return data
         return {"ok": False, "error": "doorway_bad_json"}
+    except CameraCancelled:
+        return {"ok": False, "error": "cancelled"}
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "doorway_timeout"}
     except Exception as e:
         return {"ok": False, "error": f"doorway_{type(e).__name__}"}
 
 
-def run_presence_camera_check(purpose: str = "idle") -> dict:
+def run_presence_camera_check(purpose: str = "idle", cancel=None) -> dict:
     """Keep wake confirmation separate from in-session face recognition."""
     if purpose == "wake_motion":
-        return {"doorway_detail": run_doorway_motion_once()}
-    return run_face_recognize_once()
+        return {"doorway_detail": run_doorway_motion_once(cancel)}
+    return run_face_recognize_once(cancel)
 
 def fetch_internet_loop(shared, stop_event):
     """Fetch Open-Meteo temperature/humidity and optionally weather_code.
@@ -794,18 +798,25 @@ def main():
         misses_required=DISPLAY_FACE_MISSES_REQUIRED,
         failure_grace_sec=DISPLAY_CAMERA_FAILURE_GRACE_SEC,
     ), log=lambda message: _log_dpm_event(f"[PRESENCE] {message}"))
-    camera_check = CameraCheckWorker(run_presence_camera_check)
+    camera_check = SessionCameraScheduler(
+        run_presence_camera_check, min_interval_sec=DISPLAY_FACE_MIN_INTERVAL_SEC,
+        log=lambda message: _log_dpm_event(f"[PRESENCE] {message}"),
+    )
     display_light = DisplayLightController(
         time.monotonic(), motion_sec=DISPLAY_MOTION_HOLD_SEC,
         authorized_face_sec=DISPLAY_FACE_HOLD_SEC, fade_sec=DISPLAY_FADE_SEC,
         # The clock must always be readable after a service start.  This is a
         # display-only state: it does not imply presence or command a light/TV.
         initial_state="ON",
+        preserve_authorized_deadline=DISPLAY_FACE_PRESERVE_AUTHORIZED_DEADLINE,
     )
     # Keep the external-device wake policy independent from screen rendering.
     # It remains armed at startup and after an OFF transition until doorway
     # motion confirms a real return.
-    wake_confirmation_required = True
+    presence_session = PresenceSessionCoordinator(
+        presence, display_light, camera_check,
+        log=lambda message: _log_dpm_event(f"[PRESENCE] {message}"),
+    )
     light_delivery = LightOnDelivery(
         repeat_sec=LIGHT_ON_REPEAT_SEC, max_attempts=LIGHT_ON_MAX_ATTEMPTS,
     )
@@ -876,38 +887,7 @@ def main():
         motion_detected = presence.update_pir(
             now_mono, bool(state.pir_value) and not state.pir_err
             and now_mono - state.pir_mono < 2.0)
-        session = None
-        camera_result = camera_check.poll()
-        if camera_result is not None:
-            if camera_result.get("_purpose") == "wake_motion":
-                if presence.confirm_wake_motion(now_mono, camera_result):
-                    wake_confirmation_required = False
-                    session = display_light.motion(now_mono)
-                    _log_dpm_event("[PRESENCE] session=wake source=pir+doorway timer=300")
-            elif presence.record_camera(now_mono, camera_result):
-                display_light.authorized_face(now_mono)
-                _log_dpm_event("[PRESENCE] authorized_user=true timer=600")
-        if presence.check_due(now_mono, "ON" if display_light.state != "OFF" else "OFF"):
-            if camera_check.request():
-                presence.next_check = now_mono + DISPLAY_FACE_CHECK_INTERVAL_SEC
-        if motion_detected:
-            if wake_confirmation_required or display_light.state == "OFF":
-                # The startup/OFF policy: PIR is a candidate only. No light
-                # or TV command is issued until doorway motion confirms.
-                camera_check.request(requeue=True, purpose="wake_motion")
-                _log_dpm_event("[PRESENCE] wake=candidate source=pir camera=doorway")
-            else:
-                # ON/FADING policy: PIR maintains the existing session for
-                # five minutes.  Recognition is advisory and can only extend
-                # it to ten minutes for the authorised user.
-                presence.accept_active_pir(now_mono)
-                session = display_light.motion(now_mono)
-                _log_dpm_event("[PRESENCE] session=active source=pir timer=300")
-                camera_check.request(requeue=True, purpose="pir_recognition")
-        if session is None:
-            session = display_light.step(now_mono)
-        if session.display_state == "OFF":
-            wake_confirmation_required = True
+        session = presence_session.step(now_mono, motion_detected)
 
         # Discard gestures while HDMI is off, including a press begun before
         # power-off. A release after waking must not complete that old gesture.

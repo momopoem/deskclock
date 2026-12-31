@@ -19,7 +19,7 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 __product__ = "Desk Side Clock"
-__version__ = "v2.4.9"
+__version__ = "v2.5.0"
 __status__ = "release"
 APP_VERSION = __version__
 
@@ -154,6 +154,10 @@ DISPLAY_FACE_HOLD_SEC = 600.0
 DISPLAY_FADE_SEC = 30.0
 DISPLAY_FACE_CHECK_IDLE_SEC = 30.0
 DISPLAY_FACE_CHECK_INTERVAL_SEC = 60.0
+# Phase 1 trial: zero disables the normal start-to-start interval for comparison.
+DISPLAY_FACE_MIN_INTERVAL_SEC = 30.0
+# Proposed timer policy; enable only after user approval.
+DISPLAY_FACE_PRESERVE_AUTHORIZED_DEADLINE = False
 DISPLAY_FACE_MISSES_REQUIRED = 3
 DISPLAY_CAMERA_FAILURE_GRACE_SEC = 120.0
 # Wake-up is deliberately a different policy from keeping an already-visible

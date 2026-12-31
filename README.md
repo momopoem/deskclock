@@ -17,12 +17,12 @@ Raspberry Pi 5とHDMIタッチディスプレイを使った、常時表示型�
 ## 現在のバージョン
 
 - 製品名: Desk Side Clock
-- バージョン: **v2.4.9**
+- バージョン: **v2.5.0**
 - ステータス: release
 - GitHubデフォルトブランチ: `main`
 - Copyright 2026 Hiroshi Ishikawa. Powered by momopoem inc.
 
-詳細資料はv2.4.8仕様です。v2.4.9は消灯時の照明確認処理で発生していた例外を修正したホットフィックスです。
+詳細資料はv2.4.8仕様です。v2.5.0は顔認識処理の実行頻度を最適化し、入口確認の優先・重複排除・異常応答の拒否を追加しました。認識モデル、判定しきい値、画面・人感・照明・TV制御を維持します。詳細は[Phase 1設計・検証報告](documents/DeskSideClock_Phase1_FacePerformance.md)を参照してください。
 
 - `documents/DeskSideClock_基本設計書_v2.4.8.docx`
 - `documents/DeskSideClock_ソフトウェア仕様書_v2.4.8.docx`

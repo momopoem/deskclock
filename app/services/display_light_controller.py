@@ -17,7 +17,7 @@ class DisplayLightController:
     """
     def __init__(self, now: float, *, motion_sec: float = 300.0,
                  authorized_face_sec: float = 600.0, fade_sec: float = 30.0,
-                 initial_state: str = "ON"):
+                 initial_state: str = "ON", preserve_authorized_deadline: bool = False):
         self.motion_sec = float(motion_sec)
         self.authorized_face_sec = float(authorized_face_sec)
         self.fade_sec = float(fade_sec)
@@ -26,6 +26,8 @@ class DisplayLightController:
         self.state = initial_state
         self.deadline = float(now) + self.motion_sec
         self.fade_started = None
+        self.preserve_authorized_deadline = preserve_authorized_deadline
+        self.authorized_deadline = None
         self.light_on = False
         self.light_off_pending = False
 
@@ -33,6 +35,11 @@ class DisplayLightController:
         was_off = self.state == "OFF"
         self.state = "ON"
         self.deadline = float(now) + self.motion_sec
+        if self.authorized_deadline is not None:
+            if was_off or self.authorized_deadline <= now:
+                self.authorized_deadline = None
+            elif self.preserve_authorized_deadline:
+                self.deadline = max(self.deadline, self.authorized_deadline)
         self.fade_started = None
         display_command = "ON" if was_off else None
         # An unverified OFF must be cancelled by an explicit ON, because the
@@ -60,7 +67,8 @@ class DisplayLightController:
 
     def authorized_face(self, now: float) -> None:
         if self.state != "OFF":
-            self.deadline = float(now) + self.authorized_face_sec
+            self.authorized_deadline = float(now) + self.authorized_face_sec
+            self.deadline = self.authorized_deadline
             self.fade_started = None
             self.state = "ON"
 
@@ -77,6 +85,7 @@ class DisplayLightController:
             progress = (now - self.fade_started) / self.fade_sec
             if progress >= 1.0:
                 self.state = "OFF"
+                self.authorized_deadline = None
                 light_command = "OFF" if self.light_on else None
                 self.light_off_pending = bool(light_command)
                 return DisplayLightDecision("OFF", 0.0, "OFF", light_command)
